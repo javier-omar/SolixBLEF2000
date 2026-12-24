@@ -34,6 +34,9 @@ NEGOTIATION_TIMEOUT = 90
 #: Maximum time to get no response in any negotiation stage before retrying
 NEGOTIATION_RESPONSE_TIMEOUT = 15
 
+#: Extra time allowed for approval beyond the time announced by the device
+PAIRING_GRACE = 5
+
 #: Maximum time to get no response in the 1st negotiation stage before retrying
 NEGOTIATION_RESPONSE_DELAY = 10
 

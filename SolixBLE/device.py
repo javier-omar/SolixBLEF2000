@@ -23,11 +23,14 @@ from Crypto.Cipher import AES
 from cryptography.hazmat.primitives.asymmetric.ec import (
     ECDH,
     SECP256R1,
+    EllipticCurvePrivateKey,
     EllipticCurvePublicKey,
     derive_private_key,
+    generate_private_key,
 )
 from cryptography.hazmat.primitives.padding import PKCS7
 
+from . import encrypted_handshake as handshake
 from .const import (
     BASE_TIMESTAMP,
     DEFAULT_METADATA_INT,
@@ -41,6 +44,7 @@ from .const import (
     NEGOTIATION_COMMAND_5,
     NEGOTIATION_RESPONSE_TIMEOUT,
     NEGOTIATION_TIMEOUT,
+    PAIRING_GRACE,
     PRIVATE_KEY,
     RECONNECT_ATTEMPTS_MAX,
     RECONNECT_DELAY,
@@ -51,6 +55,26 @@ from .const import (
 
 _LOGGER = logging.getLogger(__name__)
 
+#: Addresses of devices which have completed the encrypted handshake. Shared by
+#: all instances so that a new instance does not have to be refused first.
+_ENCRYPTED_ADDRESSES: set[str] = set()
+
+
+class _PacketCollector:
+    """Collects several packets of the same type, however close together."""
+
+    def __init__(self, count: int) -> None:
+        """Start waiting for count packets."""
+        self._count = count
+        self._packets: list[bytes] = []
+        self.complete: asyncio.Future = asyncio.get_running_loop().create_future()
+
+    def set_result(self, payload: bytes) -> None:
+        """Add the payload of a packet (same interface as a future)."""
+        self._packets.append(payload)
+        if len(self._packets) == self._count and not self.complete.done():
+            self.complete.set_result(self._packets)
+
 
 class SolixBLEDevice:
     """Solix BLE device object."""
@@ -59,6 +83,10 @@ class SolixBLEDevice:
     #: override this if their model uses different telemetry command codes
     #: (e.g the C1000 Gen 2 uses ``c421``/``c900`` instead of ``c402``/``c405``).
     _TELEMETRY_COMMANDS: tuple[str, ...] = ("c402", "4300", "c405")
+
+    #: If the encrypted handshake should be tried when a device refuses the
+    #: clear-text one. Disabled by classes which have their own handshake.
+    _ENCRYPTED_FALLBACK: bool = True
 
     def __init__(self, ble_device: BLEDevice) -> None:
         """Initialise device object. Does not connect automatically."""
@@ -87,6 +115,16 @@ class SolixBLEDevice:
         # replaced with the characteristic itself if the device reports blank UUIDs
         self._command_char: BleakGATTCharacteristic | str = UUID_COMMAND
 
+        # State of the encrypted handshake used by newer firmware
+        self._encrypted: bool = False
+        self._authorized: bool = False
+        self._replied: bool = False
+        self._refused: bool = False
+        self._private_key: EllipticCurvePrivateKey | None = None
+        self._pairing_window: int | None = None
+        self._device_mtu: bytes = bytes.fromhex("00f0")
+        self._device_auth: bytes | None = None
+
     def add_callback(self, function: Callable[[], None]) -> None:
         """Register a callback to be run on state updates.
 
@@ -107,6 +145,11 @@ class SolixBLEDevice:
 
     async def _initiate_negotiations(self) -> None:
         """Send the negotiation initiation command."""
+        if self._encrypted:
+            return await self._send_handshake(
+                "4001", handshake.parameter("a1", handshake.timestamp())
+            )
+
         await self._client.write_gatt_char(
             self._command_char,
             bytes.fromhex(NEGOTIATION_COMMAND_0),
@@ -122,6 +165,36 @@ class SolixBLEDevice:
         :param max_attempts: Maximum number of attempts to try to connect (default=3).
         :param run_callbacks: Execute registered callbacks on successful connection (default=True).
         """
+        encrypted = self._ENCRYPTED_FALLBACK and self.address in _ENCRYPTED_ADDRESSES
+        if await self._connect(max_attempts, run_callbacks, encrypted):
+            return True
+
+        # A device which drops the link without ever answering has refused the
+        # handshake. Newer firmware does this to the clear-text handshake.
+        if not self._refused:
+            return False
+
+        if encrypted:
+            _ENCRYPTED_ADDRESSES.discard(self.address)
+            return False
+
+        _LOGGER.debug(
+            "'%s' refused the clear-text handshake; trying the encrypted one...",
+            self.name,
+        )
+        return await self._connect(max_attempts, run_callbacks, encrypted=True)
+
+    async def _connect(
+        self, max_attempts: int, run_callbacks: bool, encrypted: bool
+    ) -> bool:
+        """Make a single attempt to connect and negotiate.
+
+        :param max_attempts: Maximum number of attempts to establish the link.
+        :param run_callbacks: Execute registered callbacks on success.
+        :param encrypted: Use the encrypted handshake.
+        :returns: True if connected and negotiated.
+        """
+        self._refused = False
         self._connection_attempts = self._connection_attempts + 1
 
         try:
@@ -132,6 +205,8 @@ class SolixBLEDevice:
 
             # Reset negotiated details but keep any data
             self._reset_session(reset_data=False)
+            self._encrypted = encrypted
+            self._replied = False
 
             # Make new client and connect
             self._client = await establish_connection(
@@ -190,7 +265,11 @@ class SolixBLEDevice:
             async with asyncio.timeout(NEGOTIATION_TIMEOUT):
 
                 # While negotiations have not completed
-                while not self.negotiated:
+                while not self.negotiated and self._pairing_window is None:
+
+                    # There is no point waiting if the device hung up
+                    if not self.connected:
+                        raise BleakError("Device disconnected during negotiation")
 
                     # If we have not received any packet from the device in
                     # any stage then restart negotiations from the start
@@ -210,8 +289,20 @@ class SolixBLEDevice:
                     # allows us to exit immediately when negotiation occurs
                     for _ in range(0, NEGOTIATION_RESPONSE_TIMEOUT):
                         await asyncio.sleep(1)
-                        if self.negotiated:
+                        if (
+                            self.negotiated
+                            or not self.connected
+                            or self._pairing_window is not None
+                        ):
                             break
+
+                    # Older firmware does not answer the encrypted handshake. Do
+                    # not hold up the next attempt by repeating it.
+                    if self._encrypted and not self._replied:
+                        raise BleakError("No reply to the encrypted handshake")
+
+            if not self.negotiated:
+                await self._wait_for_pairing()
 
         except TimeoutError:
             _LOGGER.exception(f"Timed out attempting to negotiate with '{self.name}'!")
@@ -219,12 +310,20 @@ class SolixBLEDevice:
             return False
         except BleakError as e:
             _LOGGER.debug("Error negotiating with '%s': %s", self.name, e)
+            # The error can be raised just before the disconnect is noticed
+            if self.connected and not self._replied:
+                await asyncio.sleep(1)
+            self._refused = (
+                self._ENCRYPTED_FALLBACK and not self.connected and not self._replied
+            )
             await self._dispose_of_client()
             return False
 
         # If negotiations succeeded
         _LOGGER.debug(f"Negotiations with '{self.name}' succeeded!")
         self._connection_attempts = 0
+        if self._encrypted:
+            _ENCRYPTED_ADDRESSES.add(self.address)
 
         # Clear disconnect event if set
         if self._disconnect_event.is_set():
@@ -248,6 +347,22 @@ class SolixBLEDevice:
             self._run_state_changed_callbacks()
 
         return True
+
+    async def _wait_for_pairing(self) -> None:
+        """Wait for this client to be approved using the button on the device.
+
+        The handshake must not be restarted while waiting as that would cancel
+        the request the user is responding to.
+
+        :raises BleakError: If the device disconnects before approval.
+        :raises TimeoutError: If the button is not pressed in time.
+        """
+        window = self._pairing_window or 0
+        async with asyncio.timeout(window + PAIRING_GRACE):
+            while not self.negotiated:
+                if not self.connected:
+                    raise BleakError("Device disconnected while waiting for approval")
+                await asyncio.sleep(0.5)
 
     async def _subscribe(self) -> None:
         """Subscribe to telemetry and determine where to send commands.
@@ -347,7 +462,11 @@ class SolixBLEDevice:
 
         :returns: True/False if session has been negotiated and connected.
         """
-        return self.connected and self._shared_secret is not None
+        return (
+            self.connected
+            and self._shared_secret is not None
+            and (self._authorized or not self._encrypted)
+        )
 
     @property
     def available(self) -> bool:
@@ -593,6 +712,9 @@ class SolixBLEDevice:
 
     def _decrypt_payload(self, payload: bytes) -> bytes:
         """Decrypt telemetry packet using negotiated shared secret and IV."""
+        if self._encrypted:
+            return handshake.decrypt(self._shared_secret, payload)
+
         cipher = AES.new(
             self._shared_secret[:16], AES.MODE_CBC, iv=self._shared_secret[16:]
         )
@@ -603,6 +725,8 @@ class SolixBLEDevice:
 
     def _encrypt_payload(self, payload: bytes) -> bytes:
         """Encrypt telemetry packet using negotiated shared secret and IV."""
+        if self._encrypted:
+            return handshake.encrypt(self._shared_secret, payload)
 
         # Pad and encrypt payload
         padder = PKCS7(128).padder()
@@ -627,6 +751,11 @@ class SolixBLEDevice:
         # First byte encodes fragment info (high nibble = index, low = total)
         fragment_index = (payload[0] >> 4) & 0x0F
         fragment_total = payload[0] & 0x0F
+
+        # Unless the flag for it is not set, in which case there is no such byte
+        if self._encrypted and not cmd[0] & 0x80:
+            fragment_total = 0
+            payload = b"\x00" + payload
 
         # Multi-part message
         if fragment_total > 1:
@@ -661,7 +790,11 @@ class SolixBLEDevice:
             # Strip fragment info
             payload = payload[1:]
 
-        decrypted_payload = self._decrypt_payload(payload)
+        try:
+            decrypted_payload = self._decrypt_payload(payload)
+        except ValueError as e:
+            _LOGGER.debug("Ignoring telemetry which could not be decrypted: %s", e)
+            return
         _LOGGER.debug(f"Decrypted payload: {decrypted_payload.hex()}")
         try:
             parameters = self._parse_payload(decrypted_payload, strict=True)
@@ -724,6 +857,7 @@ class SolixBLEDevice:
             f"Received notification from '{self.name}'. length: {len(data)}, packet: '{data.hex()}'"
         )
         self._last_packet_timestamp = time.time()
+        self._replied = True
         pattern, cmd, payload = self._split_packet(data)
         _LOGGER.debug(f"Pattern: {pattern.hex()}")
         _LOGGER.debug(f"CMD: {cmd.hex()}")
@@ -739,6 +873,14 @@ class SolixBLEDevice:
             for future in self._packet_futures[pattern + cmd]:
                 future.set_result(payload)
             return
+
+        # Replies to the encrypted handshake, including the approval sent after
+        # the button is pressed. Some models send these on the session pattern.
+        if self._encrypted and (
+            pattern[2] == 0x01
+            or (not self._authorized and cmd.hex() in ("4822", "4827"))
+        ):
+            return await self._process_handshake(cmd, payload)
 
         # Match against common message types
         match pattern.hex():
@@ -766,7 +908,11 @@ class SolixBLEDevice:
                     return await self._process_telemetry(parameters)
 
                 # Encrypted telemetry messages
-                elif cmd.hex() in self._TELEMETRY_COMMANDS:
+                elif cmd.hex() in self._TELEMETRY_COMMANDS or (
+                    self._encrypted
+                    and (bytes([cmd[0] | 0x80]) + cmd[1:]).hex()
+                    in self._TELEMETRY_COMMANDS
+                ):
                     _LOGGER.debug("Received encrypted telemetry message!")
                     return await self._process_telemetry_packet(payload, cmd)
 
@@ -919,6 +1065,111 @@ class SolixBLEDevice:
                     f"Received unexpected negotiation request response from device! cmd: '{cmd}', parameters: '{self._parameters_to_str(parameters)}'"
                 )
 
+    async def _send_handshake(self, cmd: str, payload: bytes) -> None:
+        """Send a message of the encrypted handshake."""
+        await self._client.write_gatt_char(
+            self._command_char,
+            self._build_packet(
+                bytes.fromhex("030001"),
+                bytes.fromhex(cmd),
+                handshake.encrypt(self._shared_secret, payload),
+            ),
+            response=True,
+        )
+
+    async def _process_handshake(self, cmd: bytes, payload: bytes) -> None:
+        """Process a reply to the encrypted handshake and send the next message."""
+        try:
+            plain = handshake.decrypt(self._shared_secret, payload)
+        except ValueError as e:
+            _LOGGER.debug("Ignoring undecipherable reply %s: %s", cmd.hex(), e)
+            return
+
+        # Replies start with a status byte
+        status = plain[0] if plain else None
+        parameters = self._parse_payload(plain[1:])
+        _LOGGER.debug("Handshake reply %s, status: %s", cmd.hex(), status)
+        now = handshake.parameter("a1", handshake.timestamp())
+
+        try:
+            match cmd.hex():
+
+                # Hello -> offer our capabilities
+                case "4801":
+                    await self._send_handshake(
+                        "4003", now + bytes.fromhex("a30120a40200f0")
+                    )
+
+                # Capabilities of device -> request device info
+                case "4803":
+                    self._device_mtu = parameters.get("a2") or bytes.fromhex("00f0")
+                    self._device_auth = parameters.get("a5")
+                    await self._send_handshake("4029", now)
+
+                # Device info -> choose ECDH
+                case "4829":
+                    choice = bytes.fromhex("a30120")
+                    choice += handshake.parameter("a4", self._device_mtu)
+                    choice += bytes.fromhex("a50144")
+                    if self._device_auth:
+                        choice += handshake.parameter("a6", self._device_auth)
+                    await self._send_handshake("4005", now + choice)
+
+                # Choice accepted -> send our public key
+                case "4805" if status == handshake.STATUS_OK:
+                    self._private_key = generate_private_key(SECP256R1())
+                    await self._send_handshake(
+                        "4021",
+                        handshake.parameter(
+                            "a1", handshake.public_bytes(self._private_key)
+                        ),
+                    )
+
+                # Public key of device -> use the agreed secret and send the time
+                case "4821" if self._private_key and "a1" in parameters:
+                    self._shared_secret = handshake.agree_secret(
+                        self._private_key, parameters["a1"]
+                    )
+                    self._private_key = None
+                    await self._send_handshake(
+                        "4022", now + handshake.timezone_parameters()
+                    )
+
+                # Time accepted -> register this client
+                case "4822":
+                    if not self._authorized:
+                        await self._send_handshake(
+                            "4027",
+                            now + handshake.parameter("a2", handshake.CLIENT_TOKEN),
+                        )
+
+                # Registration accepted, now or after pressing the button
+                case "4827" if status == handshake.STATUS_OK:
+                    self._authorized = True
+
+                # Registration needs the button to be pressed
+                case "4827" if status == handshake.STATUS_CONFIRM:
+                    self._pairing_window = int.from_bytes(
+                        parameters.get("a1", b"\x1e"), byteorder="little"
+                    )
+                    _LOGGER.warning(
+                        "'%s' needs to approve this connection: press its Bluetooth"
+                        " button within %s seconds",
+                        self.name,
+                        self._pairing_window,
+                    )
+
+                case _:
+                    _LOGGER.debug(
+                        "Unexpected handshake reply %s, status: %s, parameters: %s",
+                        cmd.hex(),
+                        status,
+                        self._parameters_to_str(parameters),
+                    )
+
+        except BleakError as e:
+            _LOGGER.debug("Error replying to handshake %s: %s", cmd.hex(), e)
+
     def _checksum(self, packet: bytes) -> bytes:
         """Calculate the checksum byte for a packet."""
         checksum_value = 0
@@ -935,6 +1186,12 @@ class SolixBLEDevice:
         """
         if not self.negotiated:
             raise ConnectionError("Not connected to device")
+
+        # The encrypted handshake sets the clock of the device to the real time
+        if self._encrypted:
+            return await self._send_encrypted_packet(
+                cmd, payload + bytes.fromhex("fe0503") + handshake.timestamp()
+            )
 
         # Commands include a timestamp in the payload to prevent replay attacks
         # and that timestamp is set during negotiations
@@ -1041,6 +1298,34 @@ class SolixBLEDevice:
             return None
         finally:
             self._deregister_future(future, pattern, cmd)
+
+    async def _request_fragments(
+        self, cmd: bytes, payload: bytes, response: bytes, count: int = 2
+    ) -> bytes:
+        """Send a command and return the joined payload of its split response.
+
+        Listening starts before the command is sent as the parts of the response
+        can arrive immediately and only milliseconds apart.
+
+        :param cmd: 2 bytes containing command type.
+        :param payload: Payload of the command.
+        :param response: 2 byte command of the response.
+        :param count: Number of packets the response is split across.
+        :returns: Payload of response, still encrypted.
+        :raises ConnectionError: If not connected/negotiated to device.
+        :raises TimeoutError: If the complete response is not received.
+        """
+        pattern = bytes.fromhex("03010f")
+        collector = _PacketCollector(count)
+        self._register_future(collector, pattern, response)
+        try:
+            await self._send_command(cmd=cmd, payload=payload)
+            packets = await asyncio.wait_for(collector.complete, 10)
+        finally:
+            self._deregister_future(collector, pattern, response)
+
+        # The first byte of each packet is its position
+        return b"".join(packet[1:] for packet in sorted(packets, key=lambda x: x[0]))
 
     def _run_state_changed_callbacks(self) -> None:
         """Execute all registered callbacks for a state change."""
@@ -1208,6 +1493,9 @@ class SolixBLEDevice:
         self._fragment_buffers = {}
         self._fragment_totals = {}
         self._shared_secret = None
+        self._authorized = False
+        self._private_key = None
+        self._pairing_window = None
         self._last_packet_timestamp = None
         self._negotiation_timestamp = None
         self._packet_futures: dict[bytes, list[asyncio.Future]] = {}

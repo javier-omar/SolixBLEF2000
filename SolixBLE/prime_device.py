@@ -101,6 +101,9 @@ class PrimeDevice(SolixBLEDevice):
     specific implementations, e.g 160w, 250w, etc.
     """
 
+    #: These devices always use their own encrypted handshake
+    _ENCRYPTED_FALLBACK: bool = False
+
     ###########################
     # Encryption / Decryption #
     ###########################
