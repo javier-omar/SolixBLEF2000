@@ -15,7 +15,6 @@ from cryptography.hazmat.primitives.asymmetric.ec import (
     derive_private_key,
 )
 
-from SolixBLE.const import UUID_COMMAND
 from SolixBLE.device import SolixBLEDevice
 
 _LOGGER = logging.getLogger(__name__)
@@ -181,7 +180,7 @@ class PrimeDevice(SolixBLEDevice):
             )
 
         await self._client.write_gatt_char(
-            UUID_COMMAND, bytes.fromhex(NEGOTIATION_COMMAND_0)
+            self._command_char, bytes.fromhex(NEGOTIATION_COMMAND_0)
         )
 
     async def _process_negotiation(self, cmd: bytes, payload: bytes) -> None:
@@ -223,7 +222,7 @@ class PrimeDevice(SolixBLEDevice):
 
                 _LOGGER.debug("Sending stage 1 response message...")
                 return await self._client.write_gatt_char(
-                    UUID_COMMAND,
+                    self._command_char,
                     bytes.fromhex(NEGOTIATION_COMMAND_1),
                 )
 
@@ -252,7 +251,7 @@ class PrimeDevice(SolixBLEDevice):
 
                 _LOGGER.debug("Sending stage 2 response message...")
                 return await self._client.write_gatt_char(
-                    UUID_COMMAND,
+                    self._command_char,
                     bytes.fromhex(NEGOTIATION_COMMAND_2),
                 )
 
@@ -281,7 +280,7 @@ class PrimeDevice(SolixBLEDevice):
 
                 _LOGGER.debug("Sending stage 3 response message...")
                 return await self._client.write_gatt_char(
-                    UUID_COMMAND,
+                    self._command_char,
                     bytes.fromhex(NEGOTIATION_COMMAND_3),
                 )
 
@@ -310,7 +309,7 @@ class PrimeDevice(SolixBLEDevice):
 
                 _LOGGER.debug("Sending stage 4 response message...")
                 return await self._client.write_gatt_char(
-                    UUID_COMMAND,
+                    self._command_char,
                     bytes.fromhex(NEGOTIATION_COMMAND_4),
                 )
 
@@ -371,7 +370,7 @@ class PrimeDevice(SolixBLEDevice):
                 )
                 _LOGGER.debug(f"Built stage 5 response packet: {new_packet.hex()}")
                 return await self._client.write_gatt_char(
-                    UUID_COMMAND,
+                    self._command_char,
                     new_packet,
                 )
 
@@ -410,7 +409,7 @@ class PrimeDevice(SolixBLEDevice):
                 )
                 _LOGGER.debug(f"Built stage 6 response packet: {new_packet.hex()}")
                 return await self._client.write_gatt_char(
-                    UUID_COMMAND,
+                    self._command_char,
                     new_packet,
                 )
 
@@ -439,7 +438,7 @@ class PrimeDevice(SolixBLEDevice):
                 )
                 _LOGGER.debug(f"Built stage 7a response packet: {new_packet_a.hex()}")
                 await self._client.write_gatt_char(
-                    UUID_COMMAND,
+                    self._command_char,
                     new_packet_a,
                 )
 
@@ -463,7 +462,7 @@ class PrimeDevice(SolixBLEDevice):
                 )
                 _LOGGER.debug(f"Built stage 7b response packet: {new_packet_b.hex()}")
                 await self._client.write_gatt_char(
-                    UUID_COMMAND,
+                    self._command_char,
                     new_packet_b,
                 )
 

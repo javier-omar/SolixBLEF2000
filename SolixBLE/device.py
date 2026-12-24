@@ -14,6 +14,7 @@ from datetime import datetime
 from functools import partial
 
 from bleak import BleakClient, BleakError
+from bleak.backends.characteristic import BleakGATTCharacteristic
 from bleak.backends.client import BaseBleakClient
 from bleak.backends.device import BLEDevice
 from bleak.exc import BleakCharacteristicNotFoundError
@@ -45,6 +46,7 @@ from .const import (
     RECONNECT_DELAY,
     UUID_COMMAND,
     UUID_TELEMETRY,
+    UUID_ZERO,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -81,6 +83,10 @@ class SolixBLEDevice:
         self._connection_attempts: int = 0
         self._shared_secret: bytes | None = None
 
+        # Characteristic commands are written to. Normally looked up by UUID but
+        # replaced with the characteristic itself if the device reports blank UUIDs
+        self._command_char: BleakGATTCharacteristic | str = UUID_COMMAND
+
     def add_callback(self, function: Callable[[], None]) -> None:
         """Register a callback to be run on state updates.
 
@@ -102,7 +108,7 @@ class SolixBLEDevice:
     async def _initiate_negotiations(self) -> None:
         """Send the negotiation initiation command."""
         await self._client.write_gatt_char(
-            UUID_COMMAND,
+            self._command_char,
             bytes.fromhex(NEGOTIATION_COMMAND_0),
             response=True,
         )
@@ -156,28 +162,27 @@ class SolixBLEDevice:
         )
         try:
             _LOGGER.debug(f"Subscribing to notifications from device '{self.name}'!")
-            await self._client.start_notify(
-                UUID_TELEMETRY, partial(self._process_notification, self._client)
-            )
+            await self._subscribe()
         except BleakCharacteristicNotFoundError:
-            # The telemetry characteristic is missing from the discovered GATT
-            # table. This is typically a stale/incomplete cached service table
-            # (e.g. the services were cached while the device was still waking
-            # from a long sleep). Clear the cache so the next reconnect
-            # rediscovers services directly from the device, then fail this
-            # attempt so the automatic reconnect retries with a clean table.
+            # The table is incomplete and could not be worked around. Drop the
+            # link and clear the cached services so the next attempt rediscovers
+            # them from the device.
             _LOGGER.debug(
                 "Telemetry characteristic not found on '%s'; clearing the GATT"
                 " cache to force a fresh service discovery on the next attempt.",
                 self.name,
             )
+            await self._dispose_of_client()
             try:
                 await clear_cache(self.address)
             except Exception as e:  # noqa: BLE001 - best effort cache clear
                 _LOGGER.debug("Failed to clear GATT cache for '%s': %s", self.name, e)
             return False
         except BleakError as e:
-            _LOGGER.debug("Error subscribing to notifications from '%s': %s", self.name, e)
+            _LOGGER.debug(
+                "Error subscribing to notifications from '%s': %s", self.name, e
+            )
+            await self._dispose_of_client()
             return False
 
         # Negotiate
@@ -210,6 +215,11 @@ class SolixBLEDevice:
 
         except TimeoutError:
             _LOGGER.exception(f"Timed out attempting to negotiate with '{self.name}'!")
+            await self._dispose_of_client()
+            return False
+        except BleakError as e:
+            _LOGGER.debug("Error negotiating with '%s': %s", self.name, e)
+            await self._dispose_of_client()
             return False
 
         # If negotiations succeeded
@@ -238,6 +248,52 @@ class SolixBLEDevice:
             self._run_state_changed_callbacks()
 
         return True
+
+    async def _subscribe(self) -> None:
+        """Subscribe to telemetry and determine where to send commands.
+
+        :raises BleakCharacteristicNotFoundError: If the characteristics are missing.
+        :raises BleakError: If subscribing fails.
+        """
+        callback = partial(self._process_notification, self._client)
+        self._command_char = UUID_COMMAND
+        try:
+            await self._client.start_notify(UUID_TELEMETRY, callback)
+        except BleakCharacteristicNotFoundError:
+            blank = self._find_blank_characteristics()
+            if blank is None:
+                raise
+            command, telemetry = blank
+            _LOGGER.debug(
+                "'%s' reported blank UUIDs for its service; using handles %s"
+                " (command) and %s (telemetry) instead.",
+                self.name,
+                command.handle,
+                telemetry.handle,
+            )
+            await self._client.start_notify(telemetry, callback)
+            self._command_char = command
+
+    def _find_blank_characteristics(
+        self,
+    ) -> tuple[BleakGATTCharacteristic, BleakGATTCharacteristic] | None:
+        """Find the command and telemetry characteristics when UUIDs are blank.
+
+        After being idle the F2000 can get into a state where its service and
+        characteristics are still present, but with all-zero UUIDs, until it is
+        rebooted. They can still be told apart by what they support.
+
+        :returns: Command and telemetry characteristics or None if not certain.
+        """
+        for service in self._client.services:
+            if service.uuid != UUID_ZERO:
+                continue
+            chars = [c for c in service.characteristics if c.uuid == UUID_ZERO]
+            command = [c for c in chars if "write" in c.properties]
+            telemetry = [c for c in chars if "notify" in c.properties]
+            if len(chars) == 2 and len(command) == 1 and len(telemetry) == 1:
+                return command[0], telemetry[0]
+        return None
 
     async def _post_connect(self) -> None:
         """Run device-specific setup after a negotiated connection is established.
@@ -776,7 +832,7 @@ class SolixBLEDevice:
                 _LOGGER.debug(f"Parameters: {self._parameters_to_str(parameters)}")
                 _LOGGER.debug("Sending stage 1 response message...")
                 return await self._client.write_gatt_char(
-                    UUID_COMMAND, bytes.fromhex(NEGOTIATION_COMMAND_1)
+                    self._command_char, bytes.fromhex(NEGOTIATION_COMMAND_1)
                 )
 
             # Negotiation stage 2
@@ -788,7 +844,7 @@ class SolixBLEDevice:
                 _LOGGER.debug(f"Parameters: {self._parameters_to_str(parameters)}")
                 _LOGGER.debug("Sending stage 2 response message...")
                 return await self._client.write_gatt_char(
-                    UUID_COMMAND, bytes.fromhex(NEGOTIATION_COMMAND_2)
+                    self._command_char, bytes.fromhex(NEGOTIATION_COMMAND_2)
                 )
 
             # Negotiation stage 3
@@ -801,7 +857,7 @@ class SolixBLEDevice:
                 self._negotiation_timestamp = time.time()
                 _LOGGER.debug("Sending stage 3 response message...")
                 return await self._client.write_gatt_char(
-                    UUID_COMMAND, bytes.fromhex(NEGOTIATION_COMMAND_3)
+                    self._command_char, bytes.fromhex(NEGOTIATION_COMMAND_3)
                 )
 
             # Negotiation stage 4
@@ -813,7 +869,7 @@ class SolixBLEDevice:
                 _LOGGER.debug(f"Parameters: {self._parameters_to_str(parameters)}")
                 _LOGGER.debug("Sending stage 4 response message...")
                 return await self._client.write_gatt_char(
-                    UUID_COMMAND, bytes.fromhex(NEGOTIATION_COMMAND_4)
+                    self._command_char, bytes.fromhex(NEGOTIATION_COMMAND_4)
                 )
 
             # Negotiation stage 5
@@ -843,7 +899,7 @@ class SolixBLEDevice:
 
                 _LOGGER.debug("Sending stage 5 response message...")
                 return await self._client.write_gatt_char(
-                    UUID_COMMAND, bytes.fromhex(NEGOTIATION_COMMAND_5)
+                    self._command_char, bytes.fromhex(NEGOTIATION_COMMAND_5)
                 )
 
             # Negotiation stage 6 (Optional)
@@ -923,7 +979,7 @@ class SolixBLEDevice:
         _LOGGER.debug(f"Sending encrypted packet: {packet.hex()}")
 
         # Send packet
-        await self._client.write_gatt_char(UUID_COMMAND, packet)
+        await self._client.write_gatt_char(self._command_char, packet)
 
     def _register_future(
         self, future: asyncio.Future, pattern: bytes, cmd: bytes
