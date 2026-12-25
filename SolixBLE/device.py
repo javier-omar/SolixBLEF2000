@@ -301,6 +301,7 @@ class SolixBLEDevice:
                     if self._encrypted and not self._replied:
                         raise BleakError("No reply to the encrypted handshake")
 
+            # Not subject to the timeout above as the device sets its own limit
             if not self.negotiated:
                 await self._wait_for_pairing()
 
@@ -347,6 +348,30 @@ class SolixBLEDevice:
             self._run_state_changed_callbacks()
 
         return True
+
+    async def _refresh_status(self, attempts: int = 3) -> None:
+        """Request a full status, for use by :meth:`_post_connect`.
+
+        Idle devices may not send any telemetry until something changes. As the
+        data is cleared when a device has been gone for a while it would then
+        stay unavailable after reconnecting unless the status is requested.
+
+        :param attempts: Number of times to try if there is no response.
+        """
+        for attempt in range(1, attempts + 1):
+            try:
+                await self.get_status_update()
+                return
+            except (TimeoutError, BleakError, ConnectionError, ValueError) as e:
+                _LOGGER.debug(
+                    "Status request %s/%s to '%s' failed: %r",
+                    attempt,
+                    attempts,
+                    self.name,
+                    e,
+                )
+                if not self.negotiated:
+                    return
 
     async def _wait_for_pairing(self) -> None:
         """Wait for this client to be approved using the button on the device.

@@ -140,7 +140,7 @@ async def test_falls_back_and_reads_status(firmware, fast_sleep, model, write_er
     device = model(MOCK_BLE_DEVICE)
     assert await device.connect()
     assert firmware.received == [
-        "0001", "4001", "4003", "4029", "4005", "4021", "4022", "4027",
+        "0001", "4001", "4003", "4029", "4005", "4021", "4022", "4027", "4040",
     ]  # fmt: skip
 
     # Both halves of this arrive together
@@ -152,6 +152,42 @@ async def test_falls_back_and_reads_status(firmware, fast_sleep, model, write_er
     assert cmd == "4040"
     assert plain.startswith(bytes.fromhex("a10121fe0503"))
     assert abs(int.from_bytes(plain[-4:], "little") - time.time()) < 5
+    await device.disconnect()
+
+
+@pytest.mark.parametrize("model", [F2000, C1000])
+@pytest.mark.asyncio
+async def test_available_after_long_disconnect(firmware, fast_sleep, model):
+    """An idle device sends nothing itself so must be asked after reconnecting."""
+    device = model(MOCK_BLE_DEVICE)
+    assert await device.connect()
+    assert device.available
+
+    # What happens when the device has been gone for longer than the limit
+    firmware.clients[-1].is_connected = False
+    device._reset_session(reset_data=True)
+    assert not device.available
+    updates = mock.Mock()
+    device.add_callback(updates)
+
+    assert await device.connect()
+    assert device.available
+    updates.assert_called()
+    await device.disconnect()
+
+
+@pytest.mark.asyncio
+async def test_button_window_longer_than_negotiation_timeout(firmware):
+    """The time the device allows for approval should be respected."""
+    firmware.approved = firmware.press = False
+    device = F2000(MOCK_BLE_DEVICE)
+    device_module._ENCRYPTED_ADDRESSES.add(device.address)
+    with mock.patch("SolixBLE.device.NEGOTIATION_TIMEOUT", 1.5):
+        task = asyncio.create_task(device.connect())
+        await asyncio.sleep(2.5)
+        assert not task.done()
+        firmware.reply("4827", b"\x00", "030101")
+        assert await task
     await device.disconnect()
 
 
@@ -231,6 +267,7 @@ async def test_pushed_telemetry(firmware, fast_sleep):
     assert await device.connect()
     sealed = handshake.encrypt(firmware.secret, b"\x00" + STATUS)
 
+    device._data = None
     firmware.reply("4402", b"\x00" + bytes(16), "03010f", raw=True)
     await asyncio.sleep(1)
     assert device._data is None

@@ -612,6 +612,10 @@ class C1000(SolixBLEDevice):
             + seconds.to_bytes(length=4, byteorder="little", signed=False),
         )
 
+    async def _post_connect(self) -> None:
+        """Request the current status after every (re)connection."""
+        await self._refresh_status()
+
     async def get_status_update(self) -> dict[str, bytes]:
         """Request and retrieve a status update from the device.
 
